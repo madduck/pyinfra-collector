@@ -6,13 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-19
+
+### Added
+
+- `FactStore.latest_observed_for()` returns the latest value and its last
+  successful observation time per host. A maximum age excludes values at or
+  beyond the limit and values with no known observation time.
+- `FactStore.record_observed_for()` accepts the original collection time for
+  delayed writes and retries. An older observation cannot replace a newer one.
+- The README shows how to prefer live results and use recent stored results only
+  for current inventory members.
+
+### Changed
+
+- `FactStore.record_for()` refreshes the observation time even when the value
+  stays the same. It still counts only new or changed values. Missing hosts keep
+  their stored values and observation times.
+- Store upgrades preserve value history without assigning fresh timestamps to
+  older values. Age-limited reads exclude those values until a new successful
+  observation confirms them.
+
 ## [0.2.0] — 2026-11-08
 
 ### Added
 
-- Collection prints one heading per pyinfra state and a host-prefixed short
-  fact name as each successful result arrives, including at normal verbosity.
-  Reused results do not repeat these logs.
+- Collection prints one heading per pyinfra state and a host-prefixed short fact
+  name as each successful result arrives, including at normal verbosity. Reused
+  results do not repeat these logs.
 
 - `FactStore.record_for(fact, values, *args, **kwargs)` explicitly persists a
   node-to-value mapping and returns the number of new or changed observations.
@@ -25,8 +46,8 @@ and this project adheres to
   line before subsequent output. Reused results do not add separators.
 
 - `collect(fact, *args, include=..., **kwargs)` collects an explicit request
-  during preparation and returns successfully collected inventory values.
-  It uses pyinfra's fact pool and host connectors, with concurrency bounded by
+  during preparation and returns successfully collected inventory values. It
+  uses pyinfra's fact pool and host connectors, with concurrency bounded by
   `PARALLEL`. It no longer opens SQLite or persists values automatically.
 - Equivalent collection calls share their result or failure within one pyinfra
   state. Each caller receives an independent copy. Different arguments or
@@ -57,8 +78,8 @@ and this project adheres to
 - Collection works with `PARALLEL` below the inventory host count, including 1,
   without waiting for every host's deploy code to reach a barrier.
 - Collection binds host and state context for each fact greenlet and predicate.
-- Unexpected collection errors and cancellation reach every waiting caller
-  with their traceback instead of releasing callers to read stale values.
+- Unexpected collection errors and cancellation reach every waiting caller with
+  their traceback instead of releasing callers to read stale values.
 - Collection connections do not activate hosts for deployment, and native fact
   failures do not change the deployment's active or failed host sets.
 - Concurrent requests to one host serialise connector access and cleanup.
@@ -68,8 +89,8 @@ and this project adheres to
 ### Removed
 
 - Module-level `gather()`, the zero-argument `collect()` deploy, the per-host
-  collection barrier, and `PrepareEndFlush`. Collection no longer depends on
-  an unreleased `prepare_end` callback.
+  collection barrier, and `PrepareEndFlush`. Collection no longer depends on an
+  unreleased `prepare_end` callback.
 
 ## [0.1.0] — 2026-11-04
 
