@@ -1,10 +1,22 @@
 # Changelog
 
+<!-- markdownlint-configure-file {"MD024": {"siblings_only": true}} -->
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.1] — 2026-12-19
+
+### Fixed
+
+- Parallel `collect()` calls no longer overwrite the caller's pyinfra state
+  context with their private state copies. Overlapping reads restored one
+  another's copies, so later deploy operations in the same run could see a
+  different state object after `collect()` returned, and facts reading pyinfra's
+  public state saw a copy instead of the deploy state.
 
 ## [0.3.0] — 2026-12-19
 
