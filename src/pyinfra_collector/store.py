@@ -1,8 +1,7 @@
 """Persistence for collected facts.
 
-Collecting a fact from every host produces a stream of observations, not a single
-value. This module keeps those observations as an append-only log and exposes the
-latest observation per ``(node, fact, args)`` tuple.
+The store keeps a history of value changes per ``(node, fact, args)`` tuple.
+The latest row also tracks when a successful observation confirmed its value.
 
 The store is a SQLite database on the controller. Callers explicitly record
 mappings with :meth:`FactStore.record_for` without a pyinfra state or host
@@ -17,6 +16,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from gettext import gettext as _
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS facts (
     node         TEXT      NOT NULL,
     fact         TEXT      NOT NULL,
     args         TEXT      NOT NULL,
-    data         TEXT      NOT NULL
+    data         TEXT      NOT NULL,
+    observed_at  TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS facts_latest
@@ -57,14 +58,14 @@ CREATE INDEX IF NOT EXISTS facts_latest
 
 @dataclass(frozen=True)
 class Observation:
-    """One collected observation of a fact.
+    """The observation that added a value to the history of a fact.
 
     Attributes:
         node: Name of the node the fact was collected from.
         fact: Canonical fact id, e.g. ``server.Uptime``.
         args: Bound arguments the fact was called with, as JSON-compatible data.
         data: The collected value, as JSON-compatible data.
-        collected_at: Time of collection, in UTC.
+        collected_at: Time of the first observation on this row, in UTC.
     """
 
     node: str
@@ -96,15 +97,15 @@ def _now() -> datetime:
 
 def _format_time(moment: datetime) -> str:
     """Return `moment` as an ISO-8601 string, keeping microseconds."""
-    return moment.isoformat(timespec="microseconds")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 class FactStore:
-    """An append-only store of collected facts, backed by SQLite.
+    """A history of collected fact values, backed by SQLite.
 
-    The store only writes a row when the value differs from the latest value for
-    the same ``(node, fact, args)`` tuple. Repeated identical writes do not grow
-    the store. No pyinfra state or collection lifecycle is required.
+    The store adds a row only when the value changes for the same
+    ``(node, fact, args)`` tuple. An unchanged value updates the last successful
+    observation time on its row. No pyinfra state is required.
     """
 
     def __init__(self, path: Path | None = None) -> None:
@@ -120,6 +121,14 @@ class FactStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        has_observed_at = (
+            "SELECT 1 FROM pragma_table_info('facts') WHERE name = 'observed_at'"
+        )
+        if self._conn.execute(has_observed_at).fetchone() is None:
+            with self._transaction() as conn:
+                # Another opener can finish the upgrade while we wait for the lock.
+                if conn.execute(has_observed_at).fetchone() is None:
+                    conn.execute("ALTER TABLE facts ADD COLUMN observed_at TIMESTAMP")
 
     def close(self) -> None:
         """Close the underlying database connection."""
@@ -184,8 +193,9 @@ class FactStore:
 
         This method works without a pyinfra state or host connections. Only
         supplied nodes are recorded. Missing nodes remain unchanged, and
-        supplied ``None`` values are recorded normally. Each observation
-        commits separately. A later failure does not undo earlier writes.
+        supplied ``None`` values are recorded normally. The store uses the call
+        time as the observation time for all supplied values. If you record
+        results later, pass the collection time to :meth:`record_observed_for`.
 
         Args:
             fact: A fact class or its canonical id, such as ``server.Uptime``.
@@ -194,13 +204,46 @@ class FactStore:
             **kwargs: Fact keyword arguments, matching the collection call.
 
         Returns:
-            The number of new or changed observations stored. Unchanged values
-            do not create new observations. An empty mapping returns zero.
+            The number of new or changed values stored. Unchanged values refresh
+            their timestamp without adding a row. An empty mapping returns zero.
         """
+        return self.record_observed_for(fact, values, _now(), *args, **kwargs)
+
+    def record_observed_for(
+        self,
+        fact: str | FactClass,
+        values: Mapping[str, Any],
+        observed_at: datetime,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> int:
+        """Record results with their collection time instead of the current time.
+
+        Only supplied nodes are recorded. Older observations do not replace
+        newer ones. Each observation commits separately. A later failure does
+        not undo earlier writes.
+
+        Args:
+            fact: A fact class or its canonical id.
+            values: Node names mapped to successfully collected values.
+            observed_at: Time of collection for these results, with a time zone.
+            *args: Fact arguments, matching the collection call.
+            **kwargs: Fact keyword arguments, matching the collection call.
+
+        Returns:
+            The number of new or changed values stored, as in :meth:`record_for`.
+
+        Raises:
+            ValueError: If the observation time has no time zone.
+        """
+        if observed_at.utcoffset() is None:
+            raise ValueError(_("Observation time must include a time zone"))
         name = fact_id(fact)
         bound = args_data(args, kwargs)
         return sum(
-            self._record(node, name, data, bound) for node, data in values.items()
+            self._record(node, name, data, bound, observed_at)
+            for node, data in values.items()
         )
 
     def _record(
@@ -211,7 +254,7 @@ class FactStore:
         args: dict[str, Any] | None = None,
         collected_at: datetime | None = None,
     ) -> bool:
-        """Record one observation, skipping it if it repeats the latest value.
+        """Record one observation without adding duplicate values to history.
 
         Args:
             node: Name of the node the fact was collected from.
@@ -221,8 +264,9 @@ class FactStore:
             collected_at: Time of collection, defaults to now.
 
         Returns:
-            `True` if a new row was inserted, `False` if the value was unchanged.
+            `True` if a new row was inserted, `False` otherwise.
         """
+        observed_at = _format_time(collected_at or _now())
         payload = _dumps(data)
         with self._transaction() as conn:
             # Built inside the transaction so a serialisation failure rolls back
@@ -230,25 +274,27 @@ class FactStore:
             bound = _dumps(args) if args is not None else _args_json((), {})
             previous = conn.execute(
                 """
-                SELECT data FROM facts
+                SELECT id, data, COALESCE(observed_at, collected_at) AS latest_at
+                FROM facts
                 WHERE node = ? AND fact = ? AND args = ?
                 ORDER BY collected_at DESC, id DESC
                 LIMIT 1
                 """,
                 (node, fact, bound),
             ).fetchone()
-            if previous is not None and previous["data"] == payload:
-                return False
+            if previous is not None:
+                if observed_at < previous["latest_at"]:
+                    return False
+                if previous["data"] == payload:
+                    conn.execute(
+                        "UPDATE facts SET observed_at = ? WHERE id = ?",
+                        (observed_at, previous["id"]),
+                    )
+                    return False
             conn.execute(
-                "INSERT INTO facts (collected_at, node, fact, args, data)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (
-                    _format_time(collected_at or _now()),
-                    node,
-                    fact,
-                    bound,
-                    payload,
-                ),
+                "INSERT INTO facts (collected_at, observed_at, node, fact, args, data)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (observed_at, observed_at, node, fact, bound, payload),
             )
         return True
 
@@ -272,14 +318,59 @@ class FactStore:
             A mapping of node name to the latest value. Nodes that never reported
             the fact with these arguments are absent.
         """
-        fact = fact_id(fact)
-        rows = self._conn.execute(
+        return {
+            row["node"]: json.loads(row["data"])
+            for row in self._latest_rows(fact, args, kwargs)
+        }
+
+    def latest_observed_for(
+        self,
+        fact: str | FactClass,
+        max_age: timedelta | None,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, tuple[Any, datetime | None]]:
+        """Return the latest value and its last successful observation per node.
+
+        Args:
+            fact: A fact class or its canonical id.
+            max_age: Pass a duration to exclude values at least that old or with
+                no known observation time. Age uses one UTC reference time for
+                the read. Pass `None` to include all stored values. This
+                argument is positional so any fact keyword can pass through.
+            *args: Fact arguments, matching the collection call.
+            **kwargs: Fact keyword arguments, matching the collection call.
+
+        Returns:
+            A mapping of node name to `(value, observed_at)` pairs. The time is
+            in UTC, or `None` for a value not confirmed since the store upgrade.
+        """
+        now = _now()
+        result: dict[str, tuple[Any, datetime | None]] = {}
+        for row in self._latest_rows(fact, args, kwargs):
+            timestamp = row["observed_at"]
+            observed_at = (
+                None if timestamp is None else datetime.fromisoformat(timestamp)
+            )
+            if max_age is None or (
+                observed_at is not None and now - observed_at < max_age
+            ):
+                result[row["node"]] = (json.loads(row["data"]), observed_at)
+        return result
+
+    def _latest_rows(
+        self, fact: str | FactClass, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> sqlite3.Cursor:
+        """Select the newest row for each node that reported this fact."""
+        return self._conn.execute(
             """
-            SELECT node, data
+            SELECT node, data, observed_at
             FROM (
                 SELECT
                     node,
                     data,
+                    observed_at,
                     ROW_NUMBER() OVER (
                         PARTITION BY node
                         ORDER BY collected_at DESC, id DESC
@@ -290,9 +381,8 @@ class FactStore:
             WHERE rn = 1
             ORDER BY node
             """,
-            (fact, _args_json(args, kwargs)),
-        ).fetchall()
-        return {row["node"]: json.loads(row["data"]) for row in rows}
+            (fact_id(fact), _args_json(args, kwargs)),
+        )
 
     def history(
         self,
@@ -340,9 +430,11 @@ class FactStore:
 
         With neither argument, everything is deleted. With `keep`, the `keep`
         newest rows per ``(node, fact, args)`` tuple are retained. With
-        `older_than`, only rows collected before the cutoff may be deleted.
-        Both arguments may be combined: a row is deleted only when it is older
-        than the cutoff *and* not among the `keep` newest of its tuple.
+        `older_than`, only rows first collected before the cutoff can be deleted.
+        If both arguments are set, a row is deleted only if both limits allow it.
+        The last successful observation time stays with its row and is deleted
+        along with that row. A refresh does not change the order or age used here.
+        If no rows remain for a fact tuple, a later write starts its history again.
 
         Args:
             keep: Number of newest observations to retain per fact tuple.

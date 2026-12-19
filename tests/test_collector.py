@@ -2,6 +2,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from traceback import extract_tb
@@ -24,6 +25,7 @@ from pyinfra.facts import files, server
 from pyinfra_cli.util import load_deploy_file
 
 from pyinfra_collector import collect
+from pyinfra_collector import store as store_module
 from pyinfra_collector.collector import FactCollector
 from pyinfra_collector.store import FactStore
 
@@ -602,13 +604,22 @@ def test_unreachable_hosts_are_omitted_without_replacing_stored_values(
         original(connector)
 
     monkeypatch.setattr(FakeConnector, "connect", connect)
+    first = datetime(2026, 1, 2, 10, tzinfo=UTC)
+    now = first
+    monkeypatch.setattr(store_module, "_now", lambda: now)
     with FactStore() as store:
         store.record_for(server.KernelVersion, {"@fake/node2": "previous"})
+    now += timedelta(hours=1)
     with ctx_state.use(state):
         values = collect(server.KernelVersion)
     assert values == {f"@fake/node{i}": f"6.{i}.0" for i in (0, 1, 3)}
     with FactStore() as store:
-        assert store.latest("@fake/node2", "server.KernelVersion") == "previous"
+        assert store.record_for(server.KernelVersion, values) == 3
+        observed = store.latest_observed_for(server.KernelVersion, None)
+        assert observed["@fake/node2"] == ("previous", first)
+        assert store.latest_observed_for(server.KernelVersion, timedelta(hours=1)) == {
+            node: (value, now) for node, value in values.items()
+        }
     assert {host.name for host in state.active_hosts} == {"@fake/node0"}
     assert state.failed_hosts == set()
     assert {host.name for host in state.inventory if host.connected} == {"@fake/node0"}
