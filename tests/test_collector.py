@@ -10,17 +10,21 @@ from typing import Any, cast
 
 import gevent
 import pytest
+from gevent import Greenlet, getcurrent, spawn
+from gevent.event import Event
 from paramiko import SSHException
 from pyinfra.api.command import FileUploadCommand
 from pyinfra.api.config import Config
 from pyinfra.api.connect import connect_all
 from pyinfra.api.deploy import add_deploy
 from pyinfra.api.exceptions import ConnectError, PyinfraError
+from pyinfra.api.facts import FactBase
 from pyinfra.api.host import Host
 from pyinfra.api.inventory import Inventory
 from pyinfra.api.state import State
 from pyinfra.connectors.fake import FakeConnector
 from pyinfra.context import ctx_host, ctx_state
+from pyinfra.context import state as public_state
 from pyinfra.facts import files, server
 from pyinfra_cli.util import load_deploy_file
 
@@ -345,7 +349,10 @@ def test_collect_fans_out_using_existing_connections(
         assert fact is server.KernelVersion
         assert host.connector is connectors[host.name]
         assert ctx_host.get() is host  # type: ignore[no-untyped-call]
-        assert ctx_state.get() is host.state  # type: ignore[no-untyped-call]
+        # The caller's deploy state stays bound; the read runs on a private
+        # copy of the host, whose failure bookkeeping stays separate.
+        assert ctx_state.get() is state  # type: ignore[no-untyped-call]
+        assert host.state is not state
         assert host.state.fact_pool is state.fact_pool
         entered.append(host.name)
         active += 1
@@ -370,6 +377,66 @@ def test_collect_fans_out_using_existing_connections(
         len(cast(FakeConnector, host.connector).executed_commands) == 1
         for host in hosts
     )
+
+
+@pytest.mark.parametrize("reverse_release", [False, True])
+def test_parallel_reads_keep_the_caller_state_in_context(
+    make_state: Callable[..., State],
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_release: bool,
+) -> None:
+    state = make_state()
+    names = [host.name for host in state.inventory]
+    entered = {name: Event() for name in names}
+    release = {name: Event() for name in names}
+    workers: dict[str, Greenlet] = {}
+    seen: dict[str, Any] = {}
+    original = FakeConnector.run_shell_command
+
+    def run(connector: FakeConnector, command: Any, **kwargs: Any) -> Any:
+        if str(command) == "uname -r":
+            name = connector.host.name
+            # Record which state this in-flight read sees, then hold the
+            # command until the test releases it in a chosen order.
+            workers[name] = getcurrent()
+            seen[name] = ctx_state.get()  # type: ignore[no-untyped-call]
+            entered[name].set()
+            assert release[name].wait(timeout=5)
+        return original(connector, command, **kwargs)
+
+    monkeypatch.setattr(FakeConnector, "run_shell_command", run)
+    with ctx_state.use(state):
+        job = spawn(collect, server.KernelVersion)
+        for name in names:
+            assert entered[name].wait(timeout=5)
+        release_order = names[::-1] if reverse_release else names
+        for name in release_order:
+            release[name].set()
+            workers[name].join(timeout=5)
+            assert workers[name].ready()
+        values = job.get(timeout=5)
+        assert values == {f"@fake/node{i}": f"6.{i}.0" for i in range(4)}
+        assert set(seen.values()) == {state}
+        assert ctx_state.get() is state  # type: ignore[no-untyped-call]
+    assert state.active_hosts == set(state.inventory)
+
+
+class PublicStateProbe(FactBase[list[str]]):
+    """Report the active hosts seen through pyinfra's public state object."""
+
+    def command(self) -> str:
+        return "uname -r"
+
+    def process(self, output: list[str]) -> list[str]:
+        return sorted(host.name for host in public_state.active_hosts)
+
+
+def test_facts_read_the_caller_state_during_reads(state: State) -> None:
+    names = [host.name for host in state.inventory]
+    expected = sorted(names)
+    with ctx_state.use(state):
+        assert collect(PublicStateProbe) == dict.fromkeys(names, expected)
+        assert ctx_state.get() is state  # type: ignore[no-untyped-call]
 
 
 def test_concurrent_and_later_callers_share_one_collection(
@@ -647,6 +714,7 @@ def test_fact_transport_failures_do_not_change_deployment_targets(
     monkeypatch.setattr(FakeConnector, "run_shell_command", run)
     with ctx_state.use(state):
         values = collect(server.KernelVersion)
+        assert ctx_state.get() is state  # type: ignore[no-untyped-call]
     assert values == {
         f"@fake/node{i}": f"6.{i}.0" for i in range(4) if f"@fake/node{i}" != node
     }
@@ -686,11 +754,10 @@ def test_unexpected_fact_errors_propagate_after_connections_close(
         raise ValueError("invalid fact arguments")
 
     monkeypatch.setattr(Host, "get_fact", get_fact)
-    with (
-        ctx_state.use(state),
-        pytest.raises(ValueError, match="invalid fact arguments"),
-    ):
-        collect(server.KernelVersion)
+    with ctx_state.use(state):
+        with pytest.raises(ValueError, match="invalid fact arguments"):
+            collect(server.KernelVersion)
+        assert ctx_state.get() is state  # type: ignore[no-untyped-call]
     assert {host.name for host in state.inventory if host.connected} == {"@fake/node0"}
 
 

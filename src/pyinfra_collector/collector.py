@@ -180,7 +180,12 @@ class FactCollector:
                     fact_state.active_hosts = {fact_host}
                     fact_state.activated_hosts = {fact_host}
                     fact_state.failed_hosts = set()
-                    with ctx_state.use(fact_state), ctx_host.use(fact_host):
+                    # Never bind fact_state to ctx_state: pyinfra keeps one
+                    # shared slot there, and parallel reads would restore one
+                    # another's copies over the caller's state. The fact API
+                    # takes the state from fact_host, so the caller's binding
+                    # survives remote I/O.
+                    with ctx_host.use(fact_host):
                         try:
                             data = fact_host.get_fact(
                                 request.fact,
